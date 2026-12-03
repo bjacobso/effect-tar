@@ -1,6 +1,6 @@
 {
   "name": "effect-tar",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Effect-native USTAR/PAX/GNU tar and tar.gz archive reader, writer, and streaming engine",
   "keywords": [
     "archive",
