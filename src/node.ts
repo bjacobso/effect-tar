@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Readable } from "node:stream";
-import { Cause, Data, Effect, Exit, Fiber, FileSystem, Option, Scope, Stream } from "effect";
+import { Cause, Data, Effect, Exit, Fiber, FileSystem, Option, Path, Scope, Stream } from "effect";
 import { TarCompressionError, TarLimitError, TarParseError, TarPathError } from "./Diagnostic.js";
 import * as Limits from "./Limits.js";
 import { readTar, readTarGz, type ReadTarOptions, type TarEntry } from "./Reader.js";
@@ -117,9 +117,359 @@ export interface ExtractTarOptions extends ReadTarOptions {
   readonly preserveMtime?: boolean | undefined;
 }
 
-const isWithinDir = (rootDir: string, candidate: string): boolean => {
-  const rel = path.relative(rootDir, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+interface PathOps {
+  readonly resolve: (...paths: ReadonlyArray<string>) => string;
+  readonly dirname: (p: string) => string;
+  readonly join: (...paths: ReadonlyArray<string>) => string;
+  readonly relative: (from: string, to: string) => string;
+  readonly isAbsolute: (p: string) => boolean;
+  readonly sep: string;
+}
+
+const getPathOps: Effect.Effect<PathOps> = Effect.serviceOption(Path.Path).pipe(
+  Effect.map(
+    Option.match({
+      onSome: (pathService): PathOps => ({
+        resolve: (...paths) => pathService.resolve(...paths),
+        dirname: (p) => pathService.dirname(p),
+        join: (...paths) => pathService.join(...paths),
+        relative: (from, to) => pathService.relative(from, to),
+        isAbsolute: (p) => pathService.isAbsolute(p),
+        sep: pathService.sep,
+      }),
+      onNone: (): PathOps => ({
+        resolve: (...paths) => path.resolve(...paths),
+        dirname: (p) => path.dirname(p),
+        join: (...paths) => path.join(...paths),
+        relative: (from, to) => path.relative(from, to),
+        isAbsolute: (p) => path.isAbsolute(p),
+        sep: path.sep,
+      }),
+    }),
+  ),
+);
+
+const makeDirRecursive = (dirPath: string, message: string): Effect.Effect<void, TarNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService
+            .makeDirectory(dirPath, { recursive: true })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new TarNodeFsError({ operation: "mkdir", path: dirPath, message, cause }),
+              ),
+            ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: () => fs.mkdir(dirPath, { recursive: true }).then(() => undefined),
+            catch: (cause) =>
+              new TarNodeFsError({ operation: "mkdir", path: dirPath, message, cause }),
+          }),
+      }),
+    ),
+  );
+
+const resolveRealPath = (
+  targetPath: string,
+  message: string,
+): Effect.Effect<string, TarNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService
+            .realPath(targetPath)
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new TarNodeFsError({ operation: "stat", path: targetPath, message, cause }),
+              ),
+            ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: () => fs.realpath(targetPath),
+            catch: (cause) =>
+              new TarNodeFsError({ operation: "stat", path: targetPath, message, cause }),
+          }),
+      }),
+    ),
+  );
+
+const replaceSymlink = (
+  linkTarget: string,
+  targetPath: string,
+): Effect.Effect<void, TarNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          Effect.gen(function* () {
+            yield* fsService.remove(targetPath, { force: true });
+            yield* fsService.symlink(linkTarget, targetPath);
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new TarNodeFsError({
+                  operation: "symlink",
+                  path: targetPath,
+                  message: `Failed to create symlink "${targetPath}" -> "${linkTarget}"`,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: async () => {
+              await fs.rm(targetPath, { force: true });
+              await fs.symlink(linkTarget, targetPath);
+            },
+            catch: (cause) =>
+              new TarNodeFsError({
+                operation: "symlink",
+                path: targetPath,
+                message: `Failed to create symlink "${targetPath}" -> "${linkTarget}"`,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
+const replaceHardlink = (
+  existingPath: string,
+  targetPath: string,
+): Effect.Effect<void, TarNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          Effect.gen(function* () {
+            yield* fsService.remove(targetPath, { force: true });
+            yield* fsService.link(existingPath, targetPath);
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new TarNodeFsError({
+                  operation: "link",
+                  path: targetPath,
+                  message: `Failed to create hardlink "${targetPath}" -> "${existingPath}"`,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: async () => {
+              await fs.rm(targetPath, { force: true });
+              await fs.link(existingPath, targetPath);
+            },
+            catch: (cause) =>
+              new TarNodeFsError({
+                operation: "link",
+                path: targetPath,
+                message: `Failed to create hardlink "${targetPath}" -> "${existingPath}"`,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
+const chmodFile = (targetPath: string, mode: number): Effect.Effect<void, TarNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService.chmod(targetPath, mode).pipe(
+            Effect.mapError(
+              (cause) =>
+                new TarNodeFsError({
+                  operation: "chmod",
+                  path: targetPath,
+                  message: `Failed to set mode on "${targetPath}"`,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: () => fs.chmod(targetPath, mode),
+            catch: (cause) =>
+              new TarNodeFsError({
+                operation: "chmod",
+                path: targetPath,
+                message: `Failed to set mode on "${targetPath}"`,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
+const utimesFile = (targetPath: string, mtime: Date): Effect.Effect<void, TarNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService.utimes(targetPath, mtime, mtime).pipe(
+            Effect.mapError(
+              (cause) =>
+                new TarNodeFsError({
+                  operation: "utimes",
+                  path: targetPath,
+                  message: `Failed to set mtime on "${targetPath}"`,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: () => fs.utimes(targetPath, mtime, mtime),
+            catch: (cause) =>
+              new TarNodeFsError({
+                operation: "utimes",
+                path: targetPath,
+                message: `Failed to set mtime on "${targetPath}"`,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
+interface StatSummary {
+  readonly kind: "file" | "directory" | "symlink" | "other";
+  readonly mode: number;
+  readonly mtime: Date;
+}
+
+const listDirNames = (dirPath: string): Effect.Effect<ReadonlyArray<string>, TarNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService.readDirectory(dirPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new TarNodeFsError({
+                  operation: "read",
+                  path: dirPath,
+                  message: `Failed to read directory "${dirPath}"`,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: () => fs.readdir(dirPath),
+            catch: (cause) =>
+              new TarNodeFsError({
+                operation: "read",
+                path: dirPath,
+                message: `Failed to read directory "${dirPath}"`,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
+const statEntry = (
+  targetPath: string,
+  followSymlinks: boolean,
+): Effect.Effect<StatSummary, TarNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          (followSymlinks ? fsService.stat(targetPath) : fsService.lstat(targetPath)).pipe(
+            Effect.map((info): StatSummary => ({
+              kind:
+                info.type === "SymbolicLink"
+                  ? "symlink"
+                  : info.type === "Directory"
+                    ? "directory"
+                    : info.type === "File"
+                      ? "file"
+                      : "other",
+              mode: info.mode,
+              mtime: Option.getOrElse(info.mtime, () => new Date(0)),
+            })),
+            Effect.mapError(
+              (cause) =>
+                new TarNodeFsError({
+                  operation: "stat",
+                  path: targetPath,
+                  message: `Failed to stat "${targetPath}"`,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: async (): Promise<StatSummary> => {
+              const s = followSymlinks ? await fs.stat(targetPath) : await fs.lstat(targetPath);
+              return {
+                kind: s.isSymbolicLink()
+                  ? "symlink"
+                  : s.isDirectory()
+                    ? "directory"
+                    : s.isFile()
+                      ? "file"
+                      : "other",
+                mode: s.mode,
+                mtime: s.mtime,
+              };
+            },
+            catch: (cause) =>
+              new TarNodeFsError({
+                operation: "stat",
+                path: targetPath,
+                message: `Failed to stat "${targetPath}"`,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
+const readSymlinkTarget = (targetPath: string): Effect.Effect<string, TarNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService.readLink(targetPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new TarNodeFsError({
+                  operation: "read",
+                  path: targetPath,
+                  message: `Failed to read symlink "${targetPath}"`,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: () => fs.readlink(targetPath),
+            catch: (cause) =>
+              new TarNodeFsError({
+                operation: "read",
+                path: targetPath,
+                message: `Failed to read symlink "${targetPath}"`,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
+const isWithinDir = (rootDir: string, candidate: string, pathOps: PathOps): boolean => {
+  const rel = pathOps.relative(rootDir, candidate);
+  return rel === "" || (!rel.startsWith("..") && !pathOps.isAbsolute(rel));
 };
 
 export const extractTarToDir = (
@@ -131,33 +481,22 @@ export const extractTarToDir = (
   TarNodeFsError | TarCompressionError | TarParseError | TarLimitError | TarPathError
 > =>
   Effect.gen(function* () {
+    const pathOps = yield* getPathOps;
     const limits = yield* Limits.getLimits(options?.limits);
     const entries = options?.gzip
       ? yield* readTarGz(input, { limits })
       : yield* readTar(input, { limits });
 
-    const resolvedDest = path.resolve(destDir);
-    yield* Effect.tryPromise({
-      try: () => fs.mkdir(resolvedDest, { recursive: true }),
-      catch: (cause) =>
-        new TarNodeFsError({
-          operation: "mkdir",
-          path: resolvedDest,
-          message: `Failed to create destination directory "${resolvedDest}"`,
-          cause,
-        }),
-    });
+    const resolvedDest = pathOps.resolve(destDir);
+    yield* makeDirRecursive(
+      resolvedDest,
+      `Failed to create destination directory "${resolvedDest}"`,
+    );
 
-    const realDest = yield* Effect.tryPromise({
-      try: () => fs.realpath(resolvedDest),
-      catch: (cause) =>
-        new TarNodeFsError({
-          operation: "stat",
-          path: resolvedDest,
-          message: `Failed to resolve realpath for "${resolvedDest}"`,
-          cause,
-        }),
-    });
+    const realDest = yield* resolveRealPath(
+      resolvedDest,
+      `Failed to resolve realpath for "${resolvedDest}"`,
+    );
 
     for (const entry of entries) {
       const sanitized = yield* Limits.sanitizeTarPath(entry.path, {
@@ -166,8 +505,8 @@ export const extractTarToDir = (
         allowParentTraversal: false,
       });
 
-      const targetPath = path.resolve(realDest, sanitized);
-      if (!isWithinDir(realDest, targetPath)) {
+      const targetPath = pathOps.resolve(realDest, sanitized);
+      if (!isWithinDir(realDest, targetPath, pathOps)) {
         return yield* Effect.fail(
           new TarPathError({
             message: `Tar entry "${entry.path}" escapes destination directory`,
@@ -178,44 +517,20 @@ export const extractTarToDir = (
       }
 
       if (entry.type === "directory") {
-        yield* Effect.tryPromise({
-          try: () => fs.mkdir(targetPath, { recursive: true }),
-          catch: (cause) =>
-            new TarNodeFsError({
-              operation: "mkdir",
-              path: targetPath,
-              message: `Failed to create directory "${targetPath}"`,
-              cause,
-            }),
-        });
+        yield* makeDirRecursive(targetPath, `Failed to create directory "${targetPath}"`);
         continue;
       }
 
-      const parentDir = path.dirname(targetPath);
-      yield* Effect.tryPromise({
-        try: () => fs.mkdir(parentDir, { recursive: true }),
-        catch: (cause) =>
-          new TarNodeFsError({
-            operation: "mkdir",
-            path: parentDir,
-            message: `Failed to create parent directory "${parentDir}"`,
-            cause,
-          }),
-      });
+      const parentDir = pathOps.dirname(targetPath);
+      yield* makeDirRecursive(parentDir, `Failed to create parent directory "${parentDir}"`);
 
       // Verify real parent directory is still confined inside realDest (guards against symlinked parents)
-      const realParent = yield* Effect.tryPromise({
-        try: () => fs.realpath(parentDir),
-        catch: (cause) =>
-          new TarNodeFsError({
-            operation: "stat",
-            path: parentDir,
-            message: `Failed to resolve parent directory "${parentDir}"`,
-            cause,
-          }),
-      });
+      const realParent = yield* resolveRealPath(
+        parentDir,
+        `Failed to resolve parent directory "${parentDir}"`,
+      );
 
-      if (!isWithinDir(realDest, realParent)) {
+      if (!isWithinDir(realDest, realParent, pathOps)) {
         return yield* Effect.fail(
           new TarPathError({
             message: `Tar entry "${entry.path}" resolves outside destination directory via symlink`,
@@ -227,7 +542,7 @@ export const extractTarToDir = (
 
       if (entry.type === "symlink") {
         const linkTarget = entry.linkname ?? "";
-        if (linkTarget.length === 0 || path.isAbsolute(linkTarget)) {
+        if (linkTarget.length === 0 || pathOps.isAbsolute(linkTarget)) {
           return yield* Effect.fail(
             new TarPathError({
               message: `Symlink "${entry.path}" has unsafe target "${linkTarget}"`,
@@ -236,8 +551,8 @@ export const extractTarToDir = (
             }),
           );
         }
-        const resolvedLinkTarget = path.resolve(realParent, linkTarget);
-        if (!isWithinDir(realDest, resolvedLinkTarget)) {
+        const resolvedLinkTarget = pathOps.resolve(realParent, linkTarget);
+        if (!isWithinDir(realDest, resolvedLinkTarget, pathOps)) {
           return yield* Effect.fail(
             new TarPathError({
               message: `Symlink "${entry.path}" -> "${linkTarget}" escapes destination directory`,
@@ -246,19 +561,7 @@ export const extractTarToDir = (
             }),
           );
         }
-        yield* Effect.tryPromise({
-          try: async () => {
-            await fs.rm(targetPath, { force: true });
-            await fs.symlink(linkTarget, targetPath);
-          },
-          catch: (cause) =>
-            new TarNodeFsError({
-              operation: "symlink",
-              path: targetPath,
-              message: `Failed to create symlink "${targetPath}" -> "${linkTarget}"`,
-              cause,
-            }),
-        });
+        yield* replaceSymlink(linkTarget, targetPath);
         continue;
       }
 
@@ -269,8 +572,8 @@ export const extractTarToDir = (
           allowAbsolutePaths: false,
           allowParentTraversal: false,
         });
-        const resolvedLink = path.resolve(realDest, sanitizedLink);
-        if (!isWithinDir(realDest, resolvedLink)) {
+        const resolvedLink = pathOps.resolve(realDest, sanitizedLink);
+        if (!isWithinDir(realDest, resolvedLink, pathOps)) {
           return yield* Effect.fail(
             new TarPathError({
               message: `Hardlink "${entry.path}" -> "${rawLink}" escapes destination directory`,
@@ -279,58 +582,19 @@ export const extractTarToDir = (
             }),
           );
         }
-        yield* Effect.tryPromise({
-          try: async () => {
-            await fs.rm(targetPath, { force: true });
-            await fs.link(resolvedLink, targetPath);
-          },
-          catch: (cause) =>
-            new TarNodeFsError({
-              operation: "link",
-              path: targetPath,
-              message: `Failed to create hardlink "${targetPath}" -> "${resolvedLink}"`,
-              cause,
-            }),
-        });
+        yield* replaceHardlink(resolvedLink, targetPath);
         continue;
       }
 
       if (entry.type === "file") {
-        yield* Effect.tryPromise({
-          try: () => fs.writeFile(targetPath, entry.data),
-          catch: (cause) =>
-            new TarNodeFsError({
-              operation: "write",
-              path: targetPath,
-              message: `Failed to write extracted file "${targetPath}"`,
-              cause,
-            }),
-        });
+        yield* writeFileBytes(targetPath, entry.data);
 
         if (options?.preserveMode && entry.mode > 0) {
-          yield* Effect.tryPromise({
-            try: () => fs.chmod(targetPath, entry.mode & 0o777),
-            catch: (cause) =>
-              new TarNodeFsError({
-                operation: "chmod",
-                path: targetPath,
-                message: `Failed to set mode on "${targetPath}"`,
-                cause,
-              }),
-          });
+          yield* chmodFile(targetPath, entry.mode & 0o777);
         }
 
         if (options?.preserveMtime && entry.mtime.getTime() > 0) {
-          yield* Effect.tryPromise({
-            try: () => fs.utimes(targetPath, entry.mtime, entry.mtime),
-            catch: (cause) =>
-              new TarNodeFsError({
-                operation: "utimes",
-                path: targetPath,
-                message: `Failed to set mtime on "${targetPath}"`,
-                cause,
-              }),
-          });
+          yield* utimesFile(targetPath, entry.mtime);
         }
       }
     }
@@ -343,79 +607,72 @@ export interface TarDirOptions extends CreateTarOptions {
   readonly followSymlinks?: boolean | undefined;
 }
 
-const collectDirEntries = async (
+const collectDirEntries = (
   rootDir: string,
   currentDir: string,
   followSymlinks: boolean,
   out: Array<TarEntryInput>,
-): Promise<void> => {
-  const dirEntries = await fs.readdir(currentDir, { withFileTypes: true });
-  dirEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  pathOps: PathOps,
+): Effect.Effect<void, TarNodeFsError> =>
+  Effect.gen(function* () {
+    const names = [...(yield* listDirNames(currentDir))].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
 
-  for (const dirent of dirEntries) {
-    const fullPath = path.join(currentDir, dirent.name);
-    const relPath = path.relative(rootDir, fullPath).split(path.sep).join("/");
-    const stat = followSymlinks ? await fs.stat(fullPath) : await fs.lstat(fullPath);
+    for (const name of names) {
+      const fullPath = pathOps.join(currentDir, name);
+      const relPath = pathOps.relative(rootDir, fullPath).split(pathOps.sep).join("/");
+      const stat = yield* statEntry(fullPath, followSymlinks);
 
-    if (stat.isSymbolicLink()) {
-      const linkTarget = await fs.readlink(fullPath);
-      out.push({
-        path: relPath,
-        type: "symlink",
-        linkname: linkTarget,
-        mode: stat.mode & 0o7777,
-        mtime: stat.mtime,
-      });
-    } else if (stat.isDirectory()) {
-      out.push({
-        path: `${relPath}/`,
-        type: "directory",
-        mode: stat.mode & 0o7777,
-        mtime: stat.mtime,
-      });
-      await collectDirEntries(rootDir, fullPath, followSymlinks, out);
-    } else if (stat.isFile()) {
-      const buf = await fs.readFile(fullPath);
-      out.push({
-        path: relPath,
-        type: "file",
-        data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
-        mode: stat.mode & 0o7777,
-        mtime: stat.mtime,
-      });
+      if (stat.kind === "symlink") {
+        const linkTarget = yield* readSymlinkTarget(fullPath);
+        out.push({
+          path: relPath,
+          type: "symlink",
+          linkname: linkTarget,
+          mode: stat.mode & 0o7777,
+          mtime: stat.mtime,
+        });
+      } else if (stat.kind === "directory") {
+        out.push({
+          path: `${relPath}/`,
+          type: "directory",
+          mode: stat.mode & 0o7777,
+          mtime: stat.mtime,
+        });
+        yield* collectDirEntries(rootDir, fullPath, followSymlinks, out, pathOps);
+      } else if (stat.kind === "file") {
+        const data = yield* readFileBytes(fullPath);
+        out.push({
+          path: relPath,
+          type: "file",
+          data,
+          mode: stat.mode & 0o7777,
+          mtime: stat.mtime,
+        });
+      }
     }
-  }
-};
+  });
 
 export const tarDir = (
   sourceDir: string,
   options?: TarDirOptions,
 ): Effect.Effect<Uint8Array, TarNodeFsError | TarLimitError | TarCompressionError> =>
   Effect.gen(function* () {
-    const resolvedSource = path.resolve(sourceDir);
-    const entries = yield* Effect.tryPromise({
-      try: async () => {
-        const collected: Array<TarEntryInput> = [];
-        await collectDirEntries(
-          resolvedSource,
-          resolvedSource,
-          options?.followSymlinks ?? false,
-          collected,
-        );
-        return collected;
-      },
-      catch: (cause) =>
-        new TarNodeFsError({
-          operation: "read",
-          path: resolvedSource,
-          message: `Failed to read directory "${resolvedSource}"`,
-          cause,
-        }),
-    });
+    const pathOps = yield* getPathOps;
+    const resolvedSource = pathOps.resolve(sourceDir);
+    const collected: Array<TarEntryInput> = [];
+    yield* collectDirEntries(
+      resolvedSource,
+      resolvedSource,
+      options?.followSymlinks ?? false,
+      collected,
+      pathOps,
+    );
 
     return options?.gzip
-      ? yield* createTarGz(entries, options)
-      : yield* createTar(entries, options);
+      ? yield* createTarGz(collected, options)
+      : yield* createTar(collected, options);
   });
 
 export interface NodeReadableOptions {
