@@ -1,4 +1,5 @@
 import { Effect, Stream } from "effect";
+import { Tar } from "effect/encoding";
 import { TarCompressionError, TarLimitError } from "./Diagnostic.js";
 import * as Gzip from "./Gzip.js";
 import * as Header from "./Header.js";
@@ -8,7 +9,6 @@ import { collectBytes } from "./StreamAdapter.js";
 const textEncoder = new TextEncoder();
 
 export const DEFAULT_CHUNK_SIZE = 16 * 1024;
-const EOF_MARKER = new Uint8Array(Header.TAR_BLOCK_SIZE * 2);
 
 export interface TarEntryInput {
   readonly path: string;
@@ -52,6 +52,74 @@ const normalizeEntryData = (
   return data;
 };
 
+const normalizeMtime = (mtime: Date | number | undefined): Date | undefined => {
+  if (mtime === undefined) {
+    return undefined;
+  }
+  return mtime instanceof Date ? mtime : new Date(mtime * 1000);
+};
+
+const toEffectTarEntry = (entry: TarEntryInput, data: Uint8Array): Tar.Entry => {
+  const type: Header.TarEntryType = entry.type ?? "file";
+  const opts: Tar.EntryOptions = {
+    ...(entry.mode !== undefined ? { mode: entry.mode } : {}),
+    ...(entry.uid !== undefined ? { uid: entry.uid } : {}),
+    ...(entry.gid !== undefined ? { gid: entry.gid } : {}),
+    ...(entry.uname !== undefined ? { uname: entry.uname } : {}),
+    ...(entry.gname !== undefined ? { gname: entry.gname } : {}),
+    ...(entry.mtime !== undefined ? { mtime: normalizeMtime(entry.mtime) } : {}),
+    ...(entry.pax !== undefined ? { pax: entry.pax } : {}),
+  };
+
+  switch (type) {
+    case "directory":
+      return Tar.directory(entry.path, opts);
+    case "symlink":
+      return Tar.symlink(entry.path, entry.linkname ?? "", opts);
+    case "link":
+      return Tar.hardlink(entry.path, entry.linkname ?? "", opts);
+    case "character-device":
+    case "block-device":
+    case "fifo":
+      return {
+        header: {
+          path: entry.path,
+          type:
+            type === "character-device"
+              ? "CharDevice"
+              : type === "block-device"
+                ? "BlockDevice"
+                : "Fifo",
+          typeflag: type === "character-device" ? "3" : type === "block-device" ? "4" : "6",
+          size: 0,
+          mode: entry.mode ?? 0o644,
+          uid: entry.uid ?? 0,
+          gid: entry.gid ?? 0,
+          uname: entry.uname ?? "",
+          gname: entry.gname ?? "",
+          mtime: normalizeMtime(entry.mtime) ?? new Date(0),
+          ...(entry.devmajor !== undefined ? { devMajor: entry.devmajor } : {}),
+          ...(entry.devminor !== undefined ? { devMinor: entry.devminor } : {}),
+          pax: entry.pax ?? {},
+        },
+        body: Stream.empty,
+      };
+    default:
+      return Tar.file(entry.path, data, opts);
+  }
+};
+
+const sliceChunks = (chunk: Uint8Array, chunkSize: number): ReadonlyArray<Uint8Array> => {
+  if (chunk.byteLength <= chunkSize) {
+    return chunk.byteLength > 0 ? [chunk] : [];
+  }
+  const out: Array<Uint8Array> = [];
+  for (let offset = 0; offset < chunk.byteLength; offset += chunkSize) {
+    out.push(chunk.subarray(offset, Math.min(offset + chunkSize, chunk.byteLength)));
+  }
+  return out;
+};
+
 export const createTarStream = (
   entries: Iterable<TarEntryInput>,
   options?: CreateTarOptions,
@@ -59,129 +127,48 @@ export const createTarStream = (
   Stream.unwrap(
     Effect.map(Limits.getLimits(options?.limits), (limits) => {
       const chunkSize = resolveChunkSize(options?.chunkSize);
-      const iterator = entries[Symbol.iterator]();
-
-      let phase: "global-pax" | "entries" | "eof" | "done" =
-        options?.globalPax !== undefined && Object.keys(options.globalPax).length > 0
-          ? "global-pax"
-          : "entries";
       let entryCount = 0;
       let totalProducedBytes = 0;
 
-      const queue: Array<Uint8Array> = [];
-      let queueHeadOffset = 0;
-      let queuedBytes = 0;
+      const effectEntries = Stream.fromIteratorSucceed(
+        (function* () {
+          yield* entries;
+        })(),
+        1,
+      ).pipe(
+        Stream.mapEffect((entry) =>
+          Effect.gen(function* () {
+            entryCount += 1;
+            yield* Limits.checkMaxEntries(entryCount, limits);
 
-      const enqueue = (bytes: Uint8Array): void => {
-        if (bytes.byteLength === 0) {
-          return;
-        }
-        queue.push(bytes);
-        queuedBytes += bytes.byteLength;
-        totalProducedBytes += bytes.byteLength;
-      };
+            const type: Header.TarEntryType = entry.type ?? "file";
+            const data = normalizeEntryData(type, entry.data);
+            yield* Limits.checkMaxEntryBytes(data.byteLength, limits);
 
-      const dequeueChunk = (size: number): Uint8Array => {
-        const head = queue[0];
-        if (head !== undefined && head.byteLength - queueHeadOffset >= size) {
-          const out = head.slice(queueHeadOffset, queueHeadOffset + size);
-          queueHeadOffset += size;
-          if (queueHeadOffset >= head.byteLength) {
-            queue.shift();
-            queueHeadOffset = 0;
-          }
-          queuedBytes -= size;
-          return out;
-        }
-
-        const out = new Uint8Array(size);
-        let written = 0;
-        while (written < size) {
-          const current = queue[0]!;
-          const available = current.byteLength - queueHeadOffset;
-          const toCopy = Math.min(size - written, available);
-          out.set(current.subarray(queueHeadOffset, queueHeadOffset + toCopy), written);
-          written += toCopy;
-          queueHeadOffset += toCopy;
-          if (queueHeadOffset >= current.byteLength) {
-            queue.shift();
-            queueHeadOffset = 0;
-          }
-        }
-        queuedBytes -= size;
-        return out;
-      };
-
-      return Stream.unfold(undefined as undefined, () =>
-        Effect.suspend(
-          (): Effect.Effect<readonly [Uint8Array, undefined] | undefined, TarLimitError> => {
-            while (queuedBytes < chunkSize && phase !== "done") {
-              if (phase === "global-pax") {
-                enqueue(Header.encodePaxGlobalHeaderBlocks(options!.globalPax!));
-                phase = "entries";
-              } else if (phase === "entries") {
-                const next = iterator.next();
-                if (next.done) {
-                  phase = "eof";
-                } else {
-                  const entry = next.value;
-                  entryCount += 1;
-                  if (entryCount > limits.maxEntries) {
-                    return Limits.checkMaxEntries(entryCount, limits).pipe(Effect.as(undefined));
-                  }
-
-                  const type: Header.TarEntryType = entry.type ?? "file";
-                  const data = normalizeEntryData(type, entry.data);
-                  if (data.byteLength > limits.maxEntryBytes) {
-                    return Limits.checkMaxEntryBytes(data.byteLength, limits).pipe(
-                      Effect.as(undefined),
-                    );
-                  }
-
-                  const headerBlocks = Header.encodeHeaderBlocks({
-                    path: entry.path,
-                    type,
-                    size: data.byteLength,
-                    mode: entry.mode,
-                    uid: entry.uid,
-                    gid: entry.gid,
-                    mtime: entry.mtime,
-                    uname: entry.uname,
-                    gname: entry.gname,
-                    linkname: entry.linkname,
-                    devmajor: entry.devmajor,
-                    devminor: entry.devminor,
-                    pax: entry.pax,
-                  });
-
-                  enqueue(headerBlocks);
-                  if (data.byteLength > 0) {
-                    enqueue(data);
-                    const padLen = Header.paddedSize(data.byteLength) - data.byteLength;
-                    if (padLen > 0) {
-                      enqueue(new Uint8Array(padLen));
-                    }
-                  }
-                }
-              } else {
-                enqueue(EOF_MARKER);
-                phase = "done";
-              }
-
-              if (totalProducedBytes > limits.maxBytes) {
-                return Limits.checkMaxBytes(totalProducedBytes, limits).pipe(Effect.as(undefined));
-              }
-            }
-
-            if (queuedBytes === 0) {
-              return Effect.succeed(undefined);
-            }
-
-            const takeSize = Math.min(chunkSize, queuedBytes);
-            const chunk = dequeueChunk(takeSize);
-            return Effect.succeed([chunk, undefined] as const);
-          },
+            return toEffectTarEntry(entry, data);
+          }),
         ),
+      );
+
+      const encodedTar = effectEntries.pipe(
+        Stream.pipeThroughChannel(Tar.encode()),
+        Stream.catch((err) => (Tar.isTarError(err) ? Stream.die(err) : Stream.fail(err))),
+      );
+
+      const withGlobalPax =
+        options?.globalPax !== undefined && Object.keys(options.globalPax).length > 0
+          ? Stream.concat(
+              Stream.make(Header.encodePaxGlobalHeaderBlocks(options.globalPax)),
+              encodedTar,
+            )
+          : encodedTar;
+
+      return withGlobalPax.pipe(
+        Stream.flatMap((chunk) => Stream.fromIterable(sliceChunks(chunk, chunkSize))),
+        Stream.mapEffect((chunk) => {
+          totalProducedBytes += chunk.byteLength;
+          return Limits.checkMaxBytes(totalProducedBytes, limits).pipe(Effect.as(chunk));
+        }),
       );
     }),
   );
